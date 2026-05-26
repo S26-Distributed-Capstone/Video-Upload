@@ -1,9 +1,11 @@
 package com.distributed26.videostreaming.processing;
 
+import com.distributed26.videostreaming.processing.db.ProcessingDataSource;
 import com.distributed26.videostreaming.processing.db.ProcessingUploadTaskRepository;
 import com.distributed26.videostreaming.processing.db.ProcessingTaskClaimRepository;
 import com.distributed26.videostreaming.processing.db.TranscodedSegmentStatusRepository;
 import com.distributed26.videostreaming.processing.db.VideoProcessingRepository;
+import com.zaxxer.hikari.HikariDataSource;
 import com.distributed26.videostreaming.processing.runtime.LocalSpoolUploadWorkerPool;
 import com.distributed26.videostreaming.processing.runtime.ProcessingRuntime;
 import com.distributed26.videostreaming.processing.runtime.StartupRecoveryService;
@@ -25,6 +27,8 @@ import com.distributed26.videostreaming.shared.upload.events.UploadFailedEvent;
 import com.distributed26.videostreaming.shared.upload.events.UploadMetaEvent;
 import io.github.cdimascio.dotenv.Dotenv;
 import io.javalin.Javalin;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -55,8 +59,10 @@ public class ProcessingServiceApplication {
     private static final String DEV_LOG_SERVICE = "Processing-service";
     private static final String MANIFEST_PROCESSOR_EXECUTOR_NAME = "AbrManifestGenerator";
     private static final long DEFAULT_CLAIM_STALE_MILLIS = 10_000L;
-    private static final long DEFAULT_RECOVERY_RECONCILIATION_MILLIS = 60_000L;
-    private static final long DEFAULT_RECOVERY_QUEUED_STALE_MILLIS = 300_000L;
+    private static final long DEFAULT_RECOVERY_RECONCILIATION_MILLIS = 15_000L;
+    private static final long DEFAULT_RECOVERY_QUEUED_STALE_MILLIS = 45_000L;
+    private static final int RECOVERY_LOCK_KEY_1 = 267026;
+    private static final int RECOVERY_LOCK_KEY_2 = 1;
     private static volatile ExecutorService uploadExecutorRef;
     private static volatile ProcessingRuntime runtimeRef;
     private static volatile Thread bucketEnsureThread;
@@ -102,10 +108,24 @@ public class ProcessingServiceApplication {
             int poolSize = Integer.parseInt(getEnvOrDotenv(dotenv, "WORKER_POOL_SIZE", String.valueOf(dynamicDefault)));
             LOGGER.info("Detected {} available CPU(s); transcoding worker pool size = {} (default would be {})",
                     availableCpus, poolSize, dynamicDefault);
-            TranscodedSegmentStatusRepository transcodeStatusRepository = createTranscodeStatusRepository();
-            VideoProcessingRepository videoProcessingRepository = createVideoProcessingRepository();
-            ProcessingUploadTaskRepository processingUploadTaskRepository = createProcessingUploadTaskRepository();
-            ProcessingTaskClaimRepository processingTaskClaimRepository = createProcessingTaskClaimRepository();
+            TranscodedSegmentStatusRepository transcodeStatusRepository;
+            VideoProcessingRepository videoProcessingRepository;
+            ProcessingUploadTaskRepository processingUploadTaskRepository;
+            ProcessingTaskClaimRepository processingTaskClaimRepository;
+            HikariDataSource sharedDataSource;
+            try {
+                sharedDataSource = ProcessingDataSource.create();
+                LOGGER.info("Postgres connection pool created (maxPoolSize={})",
+                        sharedDataSource.getMaximumPoolSize());
+            } catch (IllegalStateException e) {
+                LOGGER.warn("Postgres not configured — all DB-backed features disabled: {}", e.getMessage());
+                sharedDataSource = null;
+            }
+            transcodeStatusRepository        = sharedDataSource != null ? createTranscodeStatusRepository(sharedDataSource)        : null;
+            videoProcessingRepository        = sharedDataSource != null ? createVideoProcessingRepository(sharedDataSource)        : null;
+            processingUploadTaskRepository   = sharedDataSource != null ? createProcessingUploadTaskRepository(sharedDataSource)   : null;
+            processingTaskClaimRepository    = sharedDataSource != null ? createProcessingTaskClaimRepository(sharedDataSource)    : null;
+            final HikariDataSource dataSourceToClose = sharedDataSource;
             Path localUploadSpoolRoot = initializeSpoolRoot(getEnvOrDotenv(dotenv, "PROCESSING_SPOOL_ROOT", "processing-spool"));
             String processorInstanceId = getEnvOrDotenv(dotenv, "HOSTNAME", "processing-service");
             long claimStaleMillis = Long.parseLong(getEnvOrDotenv(
@@ -182,6 +202,7 @@ public class ProcessingServiceApplication {
                     storageClient,
                     startupRecovery,
                     localUploadSpoolRoot,
+                    dataSourceToClose,
                     devLogPublisher,
                     recoveryReconciliationMillis
             );
@@ -192,7 +213,7 @@ public class ProcessingServiceApplication {
             }
 
             int uploadWorkerCount = Integer.parseInt(getEnvOrDotenv(dotenv, "LOCAL_UPLOAD_WORKER_COUNT", "2"));
-            long uploadPollMillis = Long.parseLong(getEnvOrDotenv(dotenv, "LOCAL_UPLOAD_POLL_MILLIS", "20000"));
+            long uploadPollMillis = Long.parseLong(getEnvOrDotenv(dotenv, "LOCAL_UPLOAD_POLL_MILLIS", "500"));
             long uploadClaimTimeoutMillis = Long.parseLong(getEnvOrDotenv(dotenv, "LOCAL_UPLOAD_CLAIM_TIMEOUT_MILLIS", "60000"));
             ExecutorService uploadExecutor = new LocalSpoolUploadWorkerPool(PROFILES, runtime, devLogPublisher).startUploadWorkers(
                     uploadWorkerCount,
@@ -226,6 +247,9 @@ public class ProcessingServiceApplication {
                 try { transcodeTaskBus.close(); } catch (Exception e) { LOGGER.warn("Error closing transcode task bus", e); }
                 try { statusEventBus.close(); } catch (Exception e) { LOGGER.warn("Error closing status event bus", e); }
                 try { storageClient.close(); } catch (Exception e) { LOGGER.warn("Error closing storage client", e); }
+                if (dataSourceToClose != null) {
+                    try { dataSourceToClose.close(); } catch (Exception e) { LOGGER.warn("Error closing DB connection pool", e); }
+                }
                 closeDevLogPublisher(devLogPublisher);
             }));
             devLogPublisherOwnedByShutdownHook = true;
@@ -293,6 +317,24 @@ public class ProcessingServiceApplication {
             RabbitMQDevLogPublisher devLogPublisher,
             long recoveryReconciliationMillis
     ) {
+        startBucketEnsureThread(
+                storageClient,
+                startupRecovery,
+                localUploadSpoolRoot,
+                null,
+                devLogPublisher,
+                recoveryReconciliationMillis
+        );
+    }
+
+    private static void startBucketEnsureThread(
+            ObjectStorageClient storageClient,
+            StartupRecoveryService startupRecovery,
+            Path localUploadSpoolRoot,
+            HikariDataSource recoveryLockDataSource,
+            RabbitMQDevLogPublisher devLogPublisher,
+            long recoveryReconciliationMillis
+    ) {
         Thread priorThread = bucketEnsureThread;
         if (priorThread != null && priorThread.isAlive()) {
             priorThread.interrupt();
@@ -302,6 +344,7 @@ public class ProcessingServiceApplication {
                 storageClient,
                 startupRecovery,
                 localUploadSpoolRoot,
+                recoveryLockDataSource,
                 devLogPublisher,
                 recoveryReconciliationMillis
         ), "processing-bucket-ensure");
@@ -314,6 +357,7 @@ public class ProcessingServiceApplication {
             ObjectStorageClient storageClient,
             StartupRecoveryService startupRecovery,
             Path localUploadSpoolRoot,
+            HikariDataSource recoveryLockDataSource,
             RabbitMQDevLogPublisher devLogPublisher,
             long recoveryReconciliationMillis
     ) {
@@ -321,7 +365,6 @@ public class ProcessingServiceApplication {
         long normalizedRecoveryReconciliationMillis = Math.max(1_000L, recoveryReconciliationMillis);
         boolean waitingForStorage = false;
         boolean storageReady = false;
-        boolean incompleteVideoRecoveryPending = true;
         while (!Thread.currentThread().isInterrupted()) {
             try {
                 storageClient.ensureBucketExists();
@@ -338,14 +381,10 @@ public class ProcessingServiceApplication {
                 delayMillis = 500L;
 
                 startupRecovery.recoverOrphanedSpoolFiles(storageClient, localUploadSpoolRoot);
-                if (incompleteVideoRecoveryPending) {
-                    startupRecovery.recoverIncompleteVideos(storageClient);
-                    incompleteVideoRecoveryPending = false;
-                }
+                runIncompleteVideoRecoveryIfLockAcquired(recoveryLockDataSource, startupRecovery, storageClient);
                 Thread.sleep(normalizedRecoveryReconciliationMillis);
             } catch (RuntimeException e) {
                 storageReady = false;
-                incompleteVideoRecoveryPending = true;
                 if (!waitingForStorage) {
                     waitingForStorage = true;
                     LOGGER.warn("MinIO unavailable during processing startup; continuing and retrying bucket ensure", e);
@@ -377,6 +416,44 @@ public class ProcessingServiceApplication {
             }
         }
         bucketEnsureThread = null;
+    }
+
+    private static void runIncompleteVideoRecoveryIfLockAcquired(
+            HikariDataSource recoveryLockDataSource,
+            StartupRecoveryService startupRecovery,
+            ObjectStorageClient storageClient
+    ) {
+        if (recoveryLockDataSource == null) {
+            startupRecovery.recoverIncompleteVideos(storageClient);
+            return;
+        }
+
+        try (Connection conn = recoveryLockDataSource.getConnection()) {
+            conn.setAutoCommit(false);
+            if (!tryRecoveryLock(conn)) {
+                conn.rollback();
+                LOGGER.debug("Skipping incomplete video recovery because another processing pod holds the recovery lock");
+                return;
+            }
+            try {
+                startupRecovery.recoverIncompleteVideos(storageClient);
+                conn.commit();
+            } finally {
+                conn.setAutoCommit(true);
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Failed to run locked incomplete video recovery", e);
+        }
+    }
+
+    private static boolean tryRecoveryLock(Connection conn) throws java.sql.SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT pg_try_advisory_xact_lock(?, ?)")) {
+            ps.setInt(1, RECOVERY_LOCK_KEY_1);
+            ps.setInt(2, RECOVERY_LOCK_KEY_2);
+            try (var rs = ps.executeQuery()) {
+                return rs.next() && rs.getBoolean(1);
+            }
+        }
     }
 
     private static RabbitMQDevLogPublisher createDevLogPublisher() {
@@ -481,36 +558,36 @@ public class ProcessingServiceApplication {
     }
 
 
-    private static TranscodedSegmentStatusRepository createTranscodeStatusRepository() {
+    private static TranscodedSegmentStatusRepository createTranscodeStatusRepository(HikariDataSource ds) {
         try {
-            return TranscodedSegmentStatusRepository.fromEnv();
-        } catch (IllegalStateException e) {
+            return new TranscodedSegmentStatusRepository(ds);
+        } catch (RuntimeException e) {
             LOGGER.warn("Postgres not configured; transcoding progress disabled: {}", e.getMessage());
             return null;
         }
     }
 
-    private static VideoProcessingRepository createVideoProcessingRepository() {
+    private static VideoProcessingRepository createVideoProcessingRepository(HikariDataSource ds) {
         try {
-            return VideoProcessingRepository.fromEnv();
+            return new VideoProcessingRepository(ds);
         } catch (IllegalStateException e) {
             LOGGER.warn("Postgres not configured; video metadata lookups disabled: {}", e.getMessage());
             return null;
         }
     }
 
-    private static ProcessingUploadTaskRepository createProcessingUploadTaskRepository() {
+    private static ProcessingUploadTaskRepository createProcessingUploadTaskRepository(HikariDataSource ds) {
         try {
-            return ProcessingUploadTaskRepository.fromEnv();
+            return new ProcessingUploadTaskRepository(ds);
         } catch (IllegalStateException e) {
             LOGGER.warn("Postgres not configured; cannot start local upload queue: {}", e.getMessage());
             return null;
         }
     }
 
-    private static ProcessingTaskClaimRepository createProcessingTaskClaimRepository() {
+    private static ProcessingTaskClaimRepository createProcessingTaskClaimRepository(HikariDataSource ds) {
         try {
-            return ProcessingTaskClaimRepository.fromEnv();
+            return new ProcessingTaskClaimRepository(ds);
         } catch (IllegalStateException e) {
             LOGGER.warn("Postgres not configured; cannot track processing task claims: {}", e.getMessage());
             return null;

@@ -27,6 +27,11 @@
           </div>
         </div>
 
+        <div id="autoscalerStatusBanner" class="autoscaler-status-banner autoscaler-off" aria-live="polite">
+          <span id="autoscalerStatusText">Autoscaling: OFF</span>
+          <button id="autoscalerToggleBtn" type="button" class="autoscaler-toggle-btn secondary" title="Turn autoscaling on or off">Turn On</button>
+        </div>
+
         <div class="controls">
           <input id="videoName" type="text" placeholder="Video name" maxlength="200" />
           <label class="file-picker" for="fileInput">
@@ -62,6 +67,23 @@
                 <div id="uploadBar" class="bar"></div>
               </div>
             </div>
+          </article>
+
+          <article class="stage-card" id="uploadClusterDashboard">
+            <div class="stage-heading">
+              <span class="stage-index cluster-icon">⬡</span>
+              <h2>Cluster</h2>
+            </div>
+
+            <div class="node-grid" id="uploadNodeGrid" aria-label="Worker node status on upload page">
+              <!-- Populated by app.js once NodeStatusEvent arrives -->
+            </div>
+
+            <p class="node-grid-legend">
+              <span class="node-dot active"></span> In Use &nbsp;
+              <span class="node-dot inactive"></span> Not In Use &nbsp;
+              <span class="node-dot down"></span> Node Down
+            </p>
           </article>
 
           <article class="stage-card hidden" id="processingBlock">
@@ -115,6 +137,36 @@
                 <div id="transcodeHighBar" class="bar"></div>
               </div>
             </div>
+          </article>
+
+          <article class="stage-card hidden" id="clusterDashboard">
+            <div class="stage-heading">
+              <span class="stage-index cluster-icon">⬡</span>
+              <h2>Cluster</h2>
+            </div>
+
+            <div class="progress-block">
+              <div class="progress-labels">
+                <span>Queue Depth</span>
+                <span id="queueDepthLabel">—</span>
+              </div>
+              <div class="progress" id="queueDepthTrack">
+                <div id="queueDepthBar" class="bar queue-bar"></div>
+              </div>
+              <div class="queue-depth-meta">
+                <span id="queueDepthScaleLabel">Scale: 10</span>
+              </div>
+            </div>
+
+            <div class="node-grid" id="nodeGrid" aria-label="Worker node status">
+              <!-- Populated by app.js once NodeStatusEvent arrives -->
+            </div>
+
+            <p class="node-grid-legend">
+              <span class="node-dot active"></span> In Use &nbsp;
+              <span class="node-dot cordoned"></span> Not In Use &nbsp;
+              <span class="node-dot unknown"></span> Unknown
+            </p>
           </article>
         </div>
       </section>

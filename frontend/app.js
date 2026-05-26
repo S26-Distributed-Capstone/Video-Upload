@@ -40,6 +40,22 @@ const playBtn = document.getElementById("playBtn");
 const refreshReadyBtn = document.getElementById("refreshReadyBtn");
 const deleteSelectedBtn = document.getElementById("deleteSelectedBtn");
 const readyList = document.getElementById("readyList");
+const clusterDashboard = document.getElementById("clusterDashboard");
+const uploadClusterDashboard = document.getElementById("uploadClusterDashboard");
+const uploadNodeGrid = document.getElementById("uploadNodeGrid");
+const nodeGrid = document.getElementById("nodeGrid");
+const queueDepthBar = document.getElementById("queueDepthBar");
+const queueDepthLabel = document.getElementById("queueDepthLabel");
+const queueDepthScaleLabel = document.getElementById("queueDepthScaleLabel");
+const autoscalerStatusBanner = document.getElementById("autoscalerStatusBanner");
+const autoscalerStatusText = document.getElementById("autoscalerStatusText");
+const autoscalerToggleBtn = document.getElementById("autoscalerToggleBtn");
+const clusterNodeGrids = [uploadNodeGrid, nodeGrid].filter(Boolean);
+
+// ── Autoscaler pause/resume state ───────────────────────────────────────────
+// Default to paused=true — autoscaling starts OFF.
+// The button is immediately usable; fetchAutoscalerStatus() will correct if needed.
+let autoscalerPaused = true;
 
 let ws = null;
 let currentVideoId = null;
@@ -70,6 +86,7 @@ let selectedVideoId = null;
 let readyVideosState = [];
 let selectedReadyVideoIds = new Set();
 let readyListBusy = false;
+let readyListLoaded = false;
 let playbackAttemptToken = 0;
 let playbackRetryTimerId = null;
 const statusUrlStoragePrefix = "upload-status-url:";
@@ -80,6 +97,23 @@ const transcodeProfiles = {
 };
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+// ── Cluster dashboard state ─────────────────────────────────────────────────
+let clusterNodeStates = [];
+let clusterQueueDepth = 0;
+let clusterQueueDepthScale = 10;
+let clusterWs = null;
+let clusterWsReconnectTimer = null;
+let autoscalerStatusRefreshTimer = null;
+const QUEUE_DEPTH_MIN_SCALE = 10;
+const QUEUE_DEPTH_SCALE_DECAY = 0.85;
+const AUTOSCALER_STATUS_REFRESH_MS = 10000;
+
+// Canonical status-service WebSocket base (e.g. "ws://192.168.1.101:8081").
+// Set once from the first known-good connectWebSocket() call and never cleared,
+// so the cluster WS always connects to the right host even in k8s multi-IP
+// deployments where vs-upload and vs-status have different LoadBalancer IPs.
+let statusServiceWsBase = null;
+
 function setPlayerVisible(visible) {
   if (!player) {
     return;
@@ -89,6 +123,229 @@ function setPlayerVisible(visible) {
 
 function isValidVideoId(videoId) {
   return typeof videoId === "string" && uuidPattern.test(videoId);
+}
+
+// ── Cluster Dashboard ───────────────────────────────────────────────────────
+
+function applyNodeStatusEvent(payload) {
+  if (!payload || payload.type !== "node_status") return;
+  clusterNodeStates = Array.isArray(payload.nodes) ? payload.nodes : [];
+  clusterQueueDepth = typeof payload.queueDepth === "number" ? payload.queueDepth : 0;
+  renderNodeGrids();
+  renderQueueDepth();
+}
+
+function applyQueueDepthEvent(payload) {
+  if (!payload || payload.type !== "queue_depth") return;
+  clusterQueueDepth = typeof payload.queueDepth === "number" ? payload.queueDepth : 0;
+  renderQueueDepth();
+}
+
+function renderNodeGrids() {
+  if (clusterNodeGrids.length === 0) return;
+  clusterNodeGrids.forEach((grid) => {
+    renderNodeGrid(grid);
+  });
+}
+
+function renderNodeGrid(nodeGridEl) {
+  if (!nodeGridEl) return;
+  nodeGridEl.innerHTML = "";
+  if (clusterNodeStates.length === 0) {
+    const placeholder = document.createElement("div");
+    placeholder.className = "node-grid-placeholder";
+    placeholder.textContent = "Waiting for cluster status…";
+    nodeGridEl.appendChild(placeholder);
+    return;
+  }
+  clusterNodeStates.forEach((node) => {
+    const el = document.createElement("div");
+    const isReady = node.ready !== false;
+    const isActive = isReady && node.state === "active";
+    const stateClass = !isReady ? "down" : (isActive ? "active" : "inactive");
+    el.className = `node-icon ${stateClass}`;
+    // Strip common suffixes like ".cluster.local" to get short name (e.g. "n5", "cp1")
+    const shortName = (node.name || "").replace(/\.cluster\.local$/, "").replace(/\..+$/, "");
+    const stateLabel = !isReady ? "Node Down" : (isActive ? "In Use" : "Not In Use");
+    el.setAttribute("title", `${node.name} — ${stateLabel}`);
+    el.setAttribute("aria-label", `${node.name}: ${stateLabel}`);
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "node-name";
+    nameSpan.textContent = shortName || node.name;
+
+    el.appendChild(nameSpan);
+    nodeGridEl.appendChild(el);
+  });
+}
+
+function renderQueueDepth() {
+  if (!queueDepthBar || !queueDepthLabel) return;
+  clusterQueueDepthScale = Math.max(
+    QUEUE_DEPTH_MIN_SCALE,
+    clusterQueueDepth,
+    Math.ceil(clusterQueueDepthScale * QUEUE_DEPTH_SCALE_DECAY),
+  );
+  const pct = Math.min(100, Math.round((clusterQueueDepth / clusterQueueDepthScale) * 100));
+  queueDepthBar.style.width = `${pct}%`;
+  queueDepthLabel.textContent = clusterQueueDepth.toLocaleString();
+  if (queueDepthScaleLabel) {
+    queueDepthScaleLabel.textContent = `Scale: ${clusterQueueDepthScale.toLocaleString()}`;
+  }
+  // Change bar colour when queue is deep
+  if (pct >= 80) {
+    queueDepthBar.classList.add("queue-bar-danger");
+  } else {
+    queueDepthBar.classList.remove("queue-bar-danger");
+  }
+}
+
+function deriveClusterWsUrl() {
+  // Prefer the canonical status-service base saved from the upload response.
+  // This is critical in k8s deployments where vs-upload and vs-status have
+  // different MetalLB IPs — window.location.origin has the upload-service IP
+  // which does NOT serve port 8081.
+  if (statusServiceWsBase) {
+    return `${statusServiceWsBase}/upload-status`;
+  }
+  // Fallback for local / Docker Compose where all services share a single IP.
+  const baseUrl = resolveBaseUrl ? resolveBaseUrl() : window.location.origin;
+  const scheme = baseUrl.startsWith("https://") ? "wss" : "ws";
+  const host = baseUrl.replace(/^https?:\/\//, "").replace(/:\d+$/, "");
+  return `${scheme}://${host}:8081/upload-status`;
+}
+
+function deriveClusterStatusUrl() {
+  if (statusServiceWsBase) {
+    try {
+      const httpBase = statusServiceWsBase.replace(/^ws/, "http");
+      return `${httpBase}/cluster-status`;
+    } catch (_) {}
+  }
+  return `${resolveBaseUrl()}/cluster-status`;
+}
+
+async function fetchClusterSnapshot() {
+  try {
+    const resp = await fetch(deriveClusterStatusUrl(), { cache: "no-store" });
+    if (!resp.ok) {
+      return;
+    }
+    const payload = await resp.json();
+    if (payload && payload.type === "node_status") {
+      applyNodeStatusEvent(payload);
+    }
+  } catch (_) {}
+}
+
+function connectClusterWebSocket() {
+  if (clusterWs && (clusterWs.readyState === WebSocket.CONNECTING || clusterWs.readyState === WebSocket.OPEN)) {
+    return;
+  }
+  clearTimeout(clusterWsReconnectTimer);
+  const url = deriveClusterWsUrl();
+  try {
+    clusterWs = new WebSocket(url);
+  } catch (err) {
+    scheduleClusterWsReconnect();
+    return;
+  }
+
+  clusterWs.addEventListener("open", () => {
+    console.log("[cluster-ws] connected to", url);
+  });
+
+  clusterWs.addEventListener("message", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (payload && payload.type === "node_status") {
+        applyNodeStatusEvent(payload);
+      } else if (payload && payload.type === "queue_depth") {
+        applyQueueDepthEvent(payload);
+      }
+    } catch (_) {}
+  });
+
+  clusterWs.addEventListener("close", () => {
+    console.log("[cluster-ws] disconnected — will reconnect");
+    clusterWs = null;
+    scheduleClusterWsReconnect();
+  });
+
+  clusterWs.addEventListener("error", () => {
+    if (clusterWs) {
+      clusterWs.close();
+    }
+  });
+}
+
+function scheduleClusterWsReconnect() {
+  clearTimeout(clusterWsReconnectTimer);
+  clusterWsReconnectTimer = setTimeout(connectClusterWebSocket, 5000);
+}
+
+// ── Autoscaler pause/resume ─────────────────────────────────────────────────
+
+function deriveAutoscalerUrl(path) {
+  return `${resolveBaseUrl()}/autoscaler${path}`;
+}
+
+function setAutoscalerPaused(paused) {
+  autoscalerPaused = paused;
+  const autoscalingOn = !paused;
+  if (autoscalerStatusText) {
+    autoscalerStatusText.textContent = autoscalingOn ? "Autoscaling: ON" : "Autoscaling: OFF";
+  }
+  if (autoscalerStatusBanner) {
+    autoscalerStatusBanner.classList.toggle("autoscaler-on", autoscalingOn);
+    autoscalerStatusBanner.classList.toggle("autoscaler-off", !autoscalingOn);
+  }
+  if (!autoscalerToggleBtn) return;
+  autoscalerToggleBtn.disabled = false;
+  if (paused) {
+    autoscalerToggleBtn.textContent = "Turn On";
+    autoscalerToggleBtn.classList.add("autoscaler-paused");
+  } else {
+    autoscalerToggleBtn.textContent = "Turn Off";
+    autoscalerToggleBtn.classList.remove("autoscaler-paused");
+  }
+}
+
+async function fetchAutoscalerStatus() {
+  try {
+    const resp = await fetch(deriveAutoscalerUrl("/status"));
+    if (!resp.ok) { return; } // keep current known state
+    const data = await resp.json();
+    setAutoscalerPaused(data.autoscalingOn === true ? false : Boolean(data.paused));
+  } catch (_) {
+    // unreachable — keep current known state, button stays enabled
+  }
+}
+
+function startAutoscalerStatusRefresh() {
+  fetchAutoscalerStatus();
+  if (autoscalerStatusRefreshTimer) {
+    clearInterval(autoscalerStatusRefreshTimer);
+  }
+  autoscalerStatusRefreshTimer = setInterval(fetchAutoscalerStatus, AUTOSCALER_STATUS_REFRESH_MS);
+}
+
+async function toggleAutoscaler() {
+  if (!autoscalerToggleBtn || autoscalerToggleBtn.disabled) return;
+  const prevPaused = autoscalerPaused;
+  autoscalerToggleBtn.disabled = true;
+  const endpoint = autoscalerPaused ? "/resume" : "/pause";
+  try {
+    const resp = await fetch(deriveAutoscalerUrl(endpoint), { method: "POST" });
+    if (!resp.ok) {
+      setAutoscalerPaused(prevPaused); // restore — but keep enabled
+      return;
+    }
+    const data = await resp.json();
+    setAutoscalerPaused(Boolean(data.paused));
+  } catch (_) {
+    setAutoscalerPaused(prevPaused); // restore — keep enabled even if unreachable
+  }
 }
 
 function getProcessingRouteVideoId() {
@@ -169,6 +426,9 @@ function enterProcessingRoute(videoId) {
   if (transcodeBlock) {
     transcodeBlock.classList.remove("hidden");
   }
+  if (clusterDashboard) {
+    clusterDashboard.classList.remove("hidden");
+  }
   setDoneMessage("", { success: true, hidden: true });
   hideRouteState();
 }
@@ -241,6 +501,9 @@ function setActiveTab(tab) {
   if (streamTabBtn) {
     streamTabBtn.classList.toggle("active", !isUpload);
     streamTabBtn.setAttribute("aria-selected", String(!isUpload));
+  }
+  if (!isUpload && !readyListLoaded) {
+    refreshReadyList();
   }
 }
 
@@ -1070,6 +1333,7 @@ async function refreshReadyList() {
       return;
     }
     const videos = await resp.json();
+    readyListLoaded = true;
     renderReadyList(videos);
   } catch (err) {
     setPlayerStatus("Failed to load ready videos.", { success: false });
@@ -1081,7 +1345,9 @@ async function deleteSingleVideo(video) {
   if (!window.confirm(`Delete "${label}" from object storage?`)) {
     return;
   }
-  setReadyListBusy(true);
+  // Optimistically remove from UI immediately so there's no grayed-out delay.
+  applyReadyVideoRemoval([video.videoId]);
+  renderReadyList(readyVideosState);
   try {
     const resp = await fetch(deriveDeleteVideoUrl(resolveBaseUrl(), video.videoId), {
       method: "DELETE"
@@ -1089,15 +1355,10 @@ async function deleteSingleVideo(video) {
     if (!resp.ok) {
       await refreshReadyList();
       setPlayerStatus(`Failed to delete video (${resp.status})`, { success: false });
-      return;
     }
-    applyReadyVideoRemoval([video.videoId]);
-    renderReadyList(readyVideosState);
   } catch (_) {
     await refreshReadyList();
     setPlayerStatus("Failed to delete video.", { success: false });
-  } finally {
-    setReadyListBusy(false);
   }
 }
 
@@ -1266,6 +1527,29 @@ function connectWebSocket(wsUrl, videoId, { isReconnect = false } = {}) {
     wsUrlLabel.textContent = wsUrl;
   }
 
+  // Save the status-service base URL the first time we get a real connection URL.
+  // This lets deriveClusterWsUrl() use the correct IP in k8s multi-IP deployments.
+  if (wsUrl && !statusServiceWsBase) {
+    try {
+      const u = new URL(wsUrl);
+      statusServiceWsBase = `${u.protocol}//${u.host}`;
+      console.log("[upload-ui] resolved statusServiceWsBase =", statusServiceWsBase);
+      // If the cluster WS already connected using the fallback (wrong) URL, bounce it
+      // so it reconnects to the now-known correct status-service host.
+      if (clusterWs) {
+        const correctClusterUrl = deriveClusterWsUrl();
+        const currentClusterUrl = clusterWs.url;
+        if (currentClusterUrl && currentClusterUrl !== correctClusterUrl) {
+          console.log("[cluster-ws] reconnecting to correct host", correctClusterUrl);
+          clearTimeout(clusterWsReconnectTimer);
+          clusterWs.close();
+          clusterWs = null;
+          // connectClusterWebSocket will be called by the close handler after clusterWs = null
+        }
+      }
+    } catch (_) {}
+  }
+
   ws = new WebSocket(wsUrl);
 
   ws.addEventListener("open", () => {
@@ -1315,6 +1599,14 @@ function connectWebSocket(wsUrl, videoId, { isReconnect = false } = {}) {
           message: payload.state === "WAITING" ? "MinIO is down. Waiting for it to come back up." : ""
         });
         scheduleProgressRefresh();
+        return;
+      }
+      if (payload && payload.type === "node_status") {
+        applyNodeStatusEvent(payload);
+        return;
+      }
+      if (payload && payload.type === "queue_depth") {
+        applyQueueDepthEvent(payload);
         return;
       }
       if (payload && payload.type === "failed") {
@@ -1695,7 +1987,6 @@ if (processingRouteStateStreamBtn) {
   processingRouteStateStreamBtn.addEventListener("click", () => setActiveTab("stream"));
 }
 
-refreshReadyList();
 const routeVideoId = getProcessingRouteVideoId();
 if (routeVideoId) {
   bootProcessingRoute(routeVideoId).catch(() => {
@@ -1705,3 +1996,22 @@ if (routeVideoId) {
   setActiveTab("upload");
 }
 setPlayerVisible(false);
+
+renderNodeGrids();
+fetchClusterSnapshot();
+connectClusterWebSocket();
+
+// ── Autoscaler toggle ───────────────────────────────────────────────────────
+setAutoscalerPaused(true);  // show OFF immediately; the autoscaler starts off
+if (autoscalerToggleBtn) {
+  autoscalerToggleBtn.addEventListener("click", toggleAutoscaler);
+}
+startAutoscalerStatusRefresh();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    fetchAutoscalerStatus();
+    fetchClusterSnapshot();
+  }
+});
+window.addEventListener("focus", fetchAutoscalerStatus);
+window.addEventListener("focus", fetchClusterSnapshot);

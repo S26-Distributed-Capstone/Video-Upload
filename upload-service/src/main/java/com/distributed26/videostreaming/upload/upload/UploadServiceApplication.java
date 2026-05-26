@@ -23,6 +23,10 @@ import io.javalin.config.SizeUnit;
 import io.javalin.http.staticfiles.Location;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
@@ -162,6 +166,8 @@ public class UploadServiceApplication {
             ctx.json(java.util.Map.of("status", "ready", "storageReady", true));
         });
         registerFrontendRoutes(app, frontendIndex);
+        registerAutoscalerProxyRoutes(app);
+        registerStatusProxyRoutes(app);
         app.post("/upload", uploadHandler::upload);
         app.post("/upload/{videoId}/fail", terminalFailureHandler::markFailed);
 
@@ -211,6 +217,7 @@ public class UploadServiceApplication {
         app.options("/*", ctx -> ctx.status(204));
         app.get("/health", ctx -> ctx.json(java.util.Map.of("status", "ok")));
         app.ws("/upload-status", uploadStatusWebSocket::configure);
+        app.get("/cluster-status", ctx -> ctx.json(uploadStatusWebSocket.currentClusterSnapshot()));
         app.get("/upload-info/{videoId}", uploadInfoHandler::getInfo);
         app.get("/dev-logs", ctx -> {
             String format = ctx.queryParam("format");
@@ -255,6 +262,11 @@ public class UploadServiceApplication {
                 storageClient.close();
             } catch (Exception e) {
                 logger.warn("Error closing status storage client", e);
+            }
+            try {
+                uploadStatusWebSocket.close();
+            } catch (Exception e) {
+                logger.warn("Error closing upload status websocket", e);
             }
             closeDevLogReader(devLogReader);
         }));
@@ -338,6 +350,97 @@ public class UploadServiceApplication {
             }
             ctx.html(frontendIndex);
         });
+    }
+
+    static void registerAutoscalerProxyRoutes(Javalin app) {
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(3))
+                .build();
+
+        app.get("/autoscaler/status", ctx -> proxyAutoscalerRequest(ctx, client, "GET", "/status"));
+        app.post("/autoscaler/resume", ctx -> proxyAutoscalerRequest(ctx, client, "POST", "/resume"));
+        app.post("/autoscaler/pause", ctx -> proxyAutoscalerRequest(ctx, client, "POST", "/pause"));
+    }
+
+    static void registerStatusProxyRoutes(Javalin app) {
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(3))
+                .build();
+
+        app.get("/cluster-status", ctx -> proxyStatusRequest(ctx, client, "GET", "/cluster-status"));
+    }
+
+    private static void proxyAutoscalerRequest(io.javalin.http.Context ctx, HttpClient client, String method, String path) {
+        String baseUrl = resolveAutoscalerInternalUrl();
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(java.time.Duration.ofSeconds(30));
+        if ("POST".equals(method)) {
+            builder.POST(HttpRequest.BodyPublishers.noBody());
+        } else {
+            builder.GET();
+        }
+        try {
+            HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            ctx.status(response.statusCode())
+                    .contentType(response.headers().firstValue("content-type").orElse("application/json"))
+                    .result(response.body());
+        } catch (Exception e) {
+            logger.warn("Autoscaler proxy failed method={} path={} baseUrl={}", method, path, baseUrl, e);
+            ctx.status(502).json(java.util.Map.of(
+                    "error", "autoscaler_unreachable",
+                    "message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()
+            ));
+        }
+    }
+
+    private static void proxyStatusRequest(io.javalin.http.Context ctx, HttpClient client, String method, String path) {
+        String baseUrl = resolveStatusInternalUrl();
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(java.time.Duration.ofSeconds(5));
+        if ("POST".equals(method)) {
+            builder.POST(HttpRequest.BodyPublishers.noBody());
+        } else {
+            builder.GET();
+        }
+        try {
+            HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            ctx.status(response.statusCode())
+                    .contentType(response.headers().firstValue("content-type").orElse("application/json"))
+                    .result(response.body());
+        } catch (Exception e) {
+            logger.warn("Status proxy failed method={} path={} baseUrl={}", method, path, baseUrl, e);
+            ctx.status(502).json(java.util.Map.of(
+                    "error", "status_service_unreachable",
+                    "message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()
+            ));
+        }
+    }
+
+    private static String resolveAutoscalerInternalUrl() {
+        String configured = System.getenv("AUTOSCALER_INTERNAL_URL");
+        if (configured != null && !configured.isBlank()) {
+            return configured.replaceAll("/+$", "");
+        }
+        return "http://" + resolveReleaseName() + "-autoscaler:8084";
+    }
+
+    private static String resolveStatusInternalUrl() {
+        String configured = System.getenv("STATUS_INTERNAL_URL");
+        if (configured != null && !configured.isBlank()) {
+            return configured.replaceAll("/+$", "");
+        }
+        return "http://" + resolveReleaseName() + "-status:8081";
+    }
+
+    private static String resolveReleaseName() {
+        String releaseName = System.getenv("HELM_RELEASE_NAME");
+        if (releaseName == null || releaseName.isBlank()) {
+            releaseName = DOTENV.get("HELM_RELEASE_NAME");
+        }
+        if (releaseName == null || releaseName.isBlank()) {
+            releaseName = "vs";
+        }
+        return releaseName;
     }
 
     static String loadFrontendIndex() {

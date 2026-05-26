@@ -147,6 +147,31 @@ video {
   cursor: not-allowed;
 }
 
+.autoscaler-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: #fff;
+  font-weight: 800;
+}
+
+.autoscaler-status-banner.autoscaler-on {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: rgba(79, 138, 120, 0.18);
+}
+
+.autoscaler-status-banner.autoscaler-off {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: rgba(201, 109, 68, 0.18);
+}
+
 body.processing-route .controls {
   display: none;
 }
@@ -285,6 +310,10 @@ body.processing-route.processing-route-terminal .stage-grid {
   display: none;
 }
 
+body.processing-route #uploadClusterDashboard {
+  display: none;
+}
+
 .stage-grid {
   display: grid;
   gap: 14px;
@@ -302,6 +331,7 @@ body.processing-route.processing-route-terminal .stage-grid {
   align-items: center;
   gap: 14px;
   margin-bottom: 14px;
+  flex-wrap: wrap;
 }
 
 .stage-heading h2 {
@@ -349,6 +379,13 @@ body.processing-route.processing-route-terminal .stage-grid {
   height: 100%;
   background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--accent-3));
   transition: width 0.28s ease;
+}
+
+.queue-depth-meta {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-align: right;
 }
 
 .progress.indeterminate .bar {
@@ -503,3 +540,136 @@ body.processing-route.processing-route-terminal .stage-grid {
     width: 100%;
   }
 }
+
+/* ─── Cluster Dashboard ─────────────────────────────────────────────────── */
+
+.stage-index.cluster-icon {
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--accent-3);
+}
+
+/* Autoscaler pause/resume toggle button */
+.autoscaler-toggle-btn {
+  margin-left: auto;
+  padding: 7px 14px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.autoscaler-toggle-btn:hover:not(:disabled) {
+  background: rgba(201, 109, 68, 0.12);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.autoscaler-toggle-btn.autoscaler-paused {
+  background: rgba(79, 138, 120, 0.12);
+  border-color: var(--accent-3);
+  color: var(--accent-3);
+}
+
+.autoscaler-toggle-btn.autoscaler-paused:hover:not(:disabled) {
+  background: rgba(79, 138, 120, 0.22);
+}
+
+/* Queue depth bar — uses accent-3 (green) and shifts to red when deep */
+.bar.queue-bar {
+  background: linear-gradient(90deg, var(--accent-3), var(--accent-2));
+}
+
+.bar.queue-bar.queue-bar-danger {
+  background: linear-gradient(90deg, var(--accent-2), var(--accent));
+}
+
+/* 6-column grid for 12 nodes */
+.node-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+  margin: 16px 0 10px;
+}
+
+.node-icon {
+  position: relative;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  cursor: default;
+  min-height: 68px;
+  padding: 6px 4px;
+  transition: background 0.35s ease, border-color 0.35s ease, opacity 0.35s ease;
+  overflow: hidden;
+  text-align: center;
+  line-height: 1;
+}
+
+.node-name {
+  pointer-events: none;
+  line-height: 1;
+}
+
+.node-icon.active {
+  background: rgba(79, 138, 120, 0.15);
+  border-color: var(--accent-3);
+  color: var(--accent-3);
+}
+
+.node-icon.inactive {
+  background: rgba(120, 107, 93, 0.08);
+  border-color: rgba(120, 107, 93, 0.35);
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.node-icon.down {
+  background: rgba(201, 109, 68, 0.12);
+  border-color: var(--accent);
+  color: var(--accent);
+  opacity: 1;
+}
+
+.node-grid-placeholder {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 0.82rem;
+  padding: 10px 0;
+  text-align: center;
+  opacity: 0.6;
+}
+
+.node-grid-legend {
+  margin: 4px 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.node-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.node-dot.active   { background: var(--accent-3); }
+.node-dot.inactive { background: var(--muted); opacity: 0.55; }
+.node-dot.down     { background: var(--accent); }
