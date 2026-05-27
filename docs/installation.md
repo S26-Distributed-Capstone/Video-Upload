@@ -2,7 +2,9 @@
 
 This document provides step-by-step instructions for installing, configuring, and running the system for the first time.
 
-For the Kubernetes deployment path, see [docs/k8s-deployment.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/k8s-deployment.md).
+This document covers the local Docker, Docker Swarm, and Kubernetes deployment paths that are currently present in the repository.
+
+For Kubernetes autoscaling behavior, see [docs/autoscaling.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/autoscaling.md).
 
 ## Prerequisites
 
@@ -160,14 +162,63 @@ docker stack rm video
 
 ## Optional: Run With Kubernetes
 
-If you want to run the replicated Kubernetes version instead of Docker Compose or Swarm, follow the Helm-based workflow in [docs/k8s-deployment.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/k8s-deployment.md).
+If you want to run the replicated Kubernetes version instead of Docker Compose or Swarm, use the Helm-based workflow below.
 
 Kubernetes notes:
 
+- prerequisites: `kubectl`, `helm`, access to a Kubernetes cluster, and a `.env` file with the secret values consumed by `deploy_k8s.sh`
+- the chart lives in `k8s/`; `deploy_k8s.sh` runs `helm install` or `helm upgrade` and injects credentials from `.env`
 - the chart deploys Postgres, RabbitMQ, and MinIO as stateful infrastructure
-- the chart deploys upload, status, processing, and streaming as scalable application Deployments
-- external access is provided through `LoadBalancer` Services plus `minikube tunnel`
-- app startup does not rely only on pod ordering; the Java RabbitMQ clients also retry broker initialization during startup
+- the chart deploys `upload-service`, `status-service`, and `streaming-service` as `Deployment` workloads
+- the chart deploys `processing-service` as a `StatefulSet` with an `emptyDir` spool mounted at `/app/processing-spool`
+- the chart also deploys the Python autoscaler and PgBouncer
+- default service exposure in `k8s/values.yaml` is `LoadBalancer`; on Minikube this usually means running `minikube tunnel`, while on k3s or other bare-metal setups it depends on your cluster's load balancer implementation
+- app startup does not rely only on pod ordering; the manifests use dependency-wait init containers and the Java RabbitMQ clients also retry broker initialization during startup
+
+Typical Kubernetes flow:
+
+```bash
+cp .env.example .env
+
+# build the Java artifacts and container image your chart should run
+mvn -pl upload-service,processing-service,streaming-service -am -DskipTests clean package
+docker build -t video-streaming-app:latest .
+
+# deploy or upgrade the Helm release named "vs"
+./deploy_k8s.sh
+# or
+./deploy_k8s.sh upgrade
+```
+
+Useful Kubernetes operations:
+
+```bash
+kubectl get pods
+kubectl get svc
+kubectl logs -l app=vs-upload -f
+kubectl logs -l app=vs-processing -f
+kubectl rollout restart deployment vs-upload vs-status vs-streaming
+kubectl rollout restart deployment vs-autoscaler
+kubectl rollout restart statefulset vs-processing
+```
+
+Autoscaler notes:
+
+- the autoscaler runs as a separate Python deployment exposed on port `8084` inside the cluster
+- autoscaling starts paused/off and can be controlled through the upload UI proxy endpoints:
+  - `GET /autoscaler/status`
+  - `POST /autoscaler/resume`
+  - `POST /autoscaler/pause`
+- it watches RabbitMQ queue depth plus processing backlog state, then scales processing capacity by adjusting the processing `StatefulSet` and cordoning or uncordoning eligible worker nodes
+- worker-node targeting is controlled by `autoscaler.nodeLabelSelector` and `scheduling.processing` in `k8s/values.yaml`
+
+If you use the rendered-manifest path instead of Helm, the repository also includes:
+
+```bash
+./scripts/rebuild-rollout-verify.sh
+```
+
+That script builds and pushes images, syncs `k8s/` to the configured control plane host, applies `k8s/kustomization.yaml`, and restarts the app workloads.
 
 ## Optional: Run Against External Shared Infrastructure
 
@@ -222,4 +273,3 @@ docker stack rm video-external
 - [docs/api.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/api.md)
 - [docs/architecture.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/architecture.md)
 - [docs/challenges.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/challenges.md)
-- [docs/k8s-deployment.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/k8s-deployment.md)

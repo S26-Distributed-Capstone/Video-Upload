@@ -16,7 +16,7 @@ In the default local setup, the services are exposed at:
 - MinIO console: `http://localhost:9001`
 - RabbitMQ management UI: `http://localhost:15672`
 
-These addresses are the same for Docker Compose and for the Minikube-based Kubernetes setup described in [docs/k8s-deployment.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/k8s-deployment.md). In Kubernetes, they are exposed through `LoadBalancer` Services and `minikube tunnel`.
+These are the default local Docker Compose addresses. In Kubernetes, the same application ports are exposed through `Service` resources; see [docs/installation.md](./installation.md) for the current deployment notes.
 
 ## Required User Configuration
 
