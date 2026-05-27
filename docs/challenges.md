@@ -5,7 +5,7 @@ This project has two main failure-handling paths:
 - `node-watcher` detects upload or processing containers that die while a video is still in progress.
 - `processing-service` performs startup recovery for videos that were left incomplete after a restart.
 
-For Kubernetes-specific deployment mechanics, see [docs/k8s-deployment.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/k8s-deployment.md).
+For deployment-specific setup details, including Kubernetes notes, see [docs/installation.md](./installation.md).
 
 Related BPMN workflow diagrams:
 

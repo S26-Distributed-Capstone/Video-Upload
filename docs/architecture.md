@@ -4,6 +4,7 @@ This document defines the system architecture using C4-equivalent diagrams. It f
 
 For supported scenarios and delivery scope, see [docs/scope.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/scope.md).
 For failure modes, coordination risks, and recovery behavior, see [docs/challenges.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/challenges.md).
+For Kubernetes autoscaling behavior, see [docs/autoscaling.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/autoscaling.md).
 
 ## Architecture Summary
 
@@ -66,20 +67,20 @@ The most distribution-sensitive part of the system is processing-service, becaus
 
 The deployment model supports multiple replicas of stateless services while reusing shared infrastructure. The deployment relationships are shown in [docs/diagrams/architecture.drawio](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/diagrams/architecture.drawio).
 
-The current repository includes two deployment styles:
+The current repository includes three deployment styles:
 
-- Docker Compose / Swarm for local and demo-oriented deployment
-- Kubernetes via Helm for replicated local-cluster deployment
+- Docker Compose for single-machine local development
+- Docker Swarm for replicated Docker-based deployment
+- Kubernetes via Helm or the rendered manifests in `k8s/` for replicated cluster deployment
 
 In Kubernetes:
 
 - Postgres, RabbitMQ, and MinIO run as `StatefulSet` workloads
-- upload-service, status-service, processing-service, and streaming-service run as `Deployment` workloads
+- upload-service, status-service, and streaming-service run as `Deployment` workloads
+- processing-service runs as a `StatefulSet` so each replica has a stable identity while still using ephemeral local spool storage
 - Kubernetes `Service` objects provide stable DNS names for in-cluster communication
-- external traffic reaches the HTTP services through `LoadBalancer` Services rather than an Ingress
+- external traffic reaches the HTTP services through `Service` resources (`LoadBalancer` by default in the Helm values) rather than an Ingress
 - service replicas are selected by label and load-balanced automatically across ready pods
-
-See [docs/k8s-deployment.md](https://github.com/S26-Distributed-Capstone/Video-Streaming/blob/main/docs/k8s-deployment.md) for the concrete chart layout and resource names.
 
 ## Redundancy
 
